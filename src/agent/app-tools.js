@@ -139,6 +139,12 @@ export default [
   "desc": "Why a transaction failed, how to fix it, and what failures cost a wallet"
  },
  {
+  "id": "anchor-discriminator",
+  "group": "Dev",
+  "title": "Anchor discriminator",
+  "desc": "The 8-byte prefix for an Anchor instruction, account or event"
+ },
+ {
   "id": "conv-bytes",
   "group": "Dev",
   "title": "Base58 / hex / base64",
