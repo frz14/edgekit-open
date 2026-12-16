@@ -163,6 +163,12 @@ export default [
   "desc": "Tick off what buyers check before they ape"
  },
  {
+  "id": "pda",
+  "group": "Dev",
+  "title": "PDA inspector",
+  "desc": "Derive a program-derived address from seeds"
+ },
+ {
   "id": "conv-qr",
   "group": "Dev",
   "title": "QR code",
