@@ -427,6 +427,12 @@ export default [
   "desc": "Close empty token accounts and get the rent back"
  },
  {
+  "id": "approvals",
+  "group": "Token",
+  "title": "Token approvals",
+  "desc": "See who can still move your coins, and revoke it"
+ },
+ {
   "id": "check",
   "group": "Token",
   "title": "Token check",

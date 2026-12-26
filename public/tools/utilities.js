@@ -139,6 +139,56 @@
     },
   });
 
+  // ---------- token approvals ----------
+  B.tool({
+    id: "approvals", group: "Token", title: "Token approvals", desc: "See who can still move your coins, and revoke it", icon: "shield-off", order: 25,
+    async render(root) {
+      const el = page(root, "Token approvals", "An app you once used may still be allowed to move a coin out of your wallet. Revoking ends that permission. Your coins stay where they are.");
+      onWallet(root, () => this.render(root));
+      const w = await gate(root, el, "check your approvals"); if (!w) return;
+      const load = async () => {
+        el.innerHTML = `<div class="card">${skeleton(3)}</div>`;
+        let r;
+        try { r = await post("/api/tools/approvals", { wallet: w }); } catch (e) { if (alive(root)) { el.innerHTML = errBox(e.message, true); $("[data-retry]", el).onclick = load; } return; }
+        if (!alive(root)) return;
+        const s = r.summary;
+        const ids = [...new Set(s.approvals.map((a) => a.mint))].slice(0, 50);
+        const meta = ids.length ? await api(`/api/tokens?ids=${ids.join(",")}`).catch(() => []) : [];
+        if (!alive(root)) return;
+        const row = (a) => {
+          const coin = meta.find((c) => c.mint === a.mint) || null, sym = coin?.symbol ? " " + coin.symbol : "";
+          const amt = (raw) => (a.decimals == null ? null : fmt.units(raw, a.decimals) + sym);
+          const can = BigInt(a.allowance) === 2n ** 64n - 1n ? "any amount" : a.decimals == null ? "a set amount" : "up to " + amt(a.allowance);
+          return `<div class="row ut-row-x">${B.avatar(coin)}<div class="row-main"><div class="row-name">${esc(coin?.name || "Coin " + fmt.short(a.mint))}</div><div class="row-sub">${esc("Can move " + can)}</div>${a.decimals == null ? "" : `<div class="row-sub">${esc("Account holds " + amt(a.balance))}</div>`}<div class="row-sub">Allowed: ${copyBtn(a.delegate)}</div>${a.state === "frozen" ? `<div class="row-sub"><span class="down">Frozen account, can't revoke</span></div>` : ""}</div></div>`;
+        };
+        const note = `<p class="note" style="margin:12px 0 0">This covers approvals on your token accounts. A coin's permanent delegate is part of the coin itself and can't be revoked: see Token check.</p>`;
+        if (!s.approvals.length) { el.innerHTML = `<div class="card"><div class="empty">No approvals found. Nobody else is allowed to move coins from your token accounts.</div>${note}</div>`; return; }
+        el.innerHTML = `<div class="card">
+          <div class="rows ut-pick">${s.approvals.map(row).join("")}</div>
+          ${s.count ? `${kv("Network fee", "about " + solTxt(s.fees))}${kv("Transactions to approve", r.txs.length)}
+          ${s.more ? `<p class="note" style="margin:8px 0 0">${s.more} more after this. Run it again once these are revoked.</p>` : ""}
+          <p class="note" style="margin:8px 0 0">Each transaction holds only Revoke instructions and the compute budget settings that set the network fee. It transfers no coins or SOL.</p>
+          <button class="btn btn-wide ut-act" id="go">${icon("shield-off")}Revoke ${s.count} approval${s.count > 1 ? "s" : ""}</button>` : ""}
+          ${note}<div id="out"></div></div>`;
+        if (!s.count) return;
+        $("#go", el).onclick = (ev) => B.busy(ev.currentTarget, async (step) => {
+          try {
+            step("Building…");
+            const fresh = await post("/api/tools/approvals", { wallet: w }); // fresh blockhash
+            if (!fresh.txs.length) throw new Error("Nothing left to revoke.");
+            const res = await signSend(fresh.txs, step);
+            if (!alive(root)) return;
+            const ok = res.filter((x) => x.ok).length;
+            $("#out", el).innerHTML = `<div class="sep"></div>${results(res, (i) => `Batch ${i + 1} of ${res.length}`)}${ok < res.length ? failNote : ""}`;
+            $("#go", el).hidden = true;
+            if (ok) B.toast(ok === res.length ? `Revoked ${fresh.summary.count} approval${fresh.summary.count > 1 ? "s" : ""}.` : `${ok} of ${res.length} batches went through.`, ok === res.length ? "ok" : "info");
+          } catch (e) { B.fail(e); }
+        });
+      };
+      load();
+    },
+  });
+
   // ---------- burn ----------
   B.tool({
     id: "burn", group: "Token", title: "Burn", desc: "Burn tokens you don't want", icon: "flame-kindling", order: 30,

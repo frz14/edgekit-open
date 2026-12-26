@@ -7,7 +7,7 @@ import {
   unpackAccount, unpackMint, getExtensionTypes, getAccountLen, getAccountTypeOfMintType,
   getTransferFeeAmount, getTransferFeeConfig, getTransferHook, getPermanentDelegate, getDefaultAccountState,
   getMintCloseAuthority, getPausableConfig,
-  createCloseAccountInstruction, createBurnCheckedInstruction, createTransferCheckedInstruction,
+  createCloseAccountInstruction, createBurnCheckedInstruction, createRevokeInstruction, createTransferCheckedInstruction,
   createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import { bondingCurvePda, canonicalPumpPoolPda, PUMP_PROGRAM_ID } from "@pump-fun/pump-sdk";
@@ -15,10 +15,10 @@ import { HttpError, ADDR } from "./http.js";
 import { rpcCall } from "./rpc.js";
 import * as F from "./feeds.js";
 
-export const MAX_TX = 1232, MAX_ROWS = 200, MAX_CLOSE = 200;
+export const MAX_TX = 1232, MAX_ROWS = 200, MAX_CLOSE = 200, MAX_REVOKE = 200;
 export const PRICE = 20_000; // micro-lamports per compute unit: 0.02 lamports/CU, modest
 // Compute unit budget per item, generous so a tx never runs out (Token-2022 with extensions costs more).
-export const CU = { close: 5_000, burn: 15_000, transfer: 15_000, ata: 30_000, sol: 300 }; // measured on mainnet sim 2026-12-03: close ~150, T22 ATA create + transfer ~22k
+export const CU = { revoke: 5_000, close: 5_000, burn: 15_000, transfer: 15_000, ata: 30_000, sol: 300 }; // measured on mainnet sim 2026-12-03: close ~150, T22 ATA create + transfer ~22k
 const BASE_FEE = 5_000n; // lamports per signature
 const U64 = 2n ** 64n - 1n;
 const PROGRAMS = [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID];
@@ -165,6 +165,51 @@ async function close(env, b) {
   return {
     txs: txs.map((t) => t.b64),
     summary: { count: now.length, lamports: String(now.reduce((s, t) => s + t.lamports, 0n)), fees: String(sumFees(txs)), more: ok.length - now.length, skipped, accounts: now.map((t) => t.address.toBase58()) },
+  };
+}
+
+// ---------- token approvals ----------
+// Token accounts where someone else may still move coins. A frozen account refuses Revoke, so it is listed but not built.
+export function approvalState(acc, wallet) {
+  if (!acc.owner.equals(wallet) || !acc.delegate || acc.delegatedAmount === 0n) return null;
+  return acc.isFrozen ? "frozen" : "active";
+}
+
+// What we hand to the wallet may hold two compute budget settings and Revoke instructions for this wallet. Nothing else.
+export function onlyRevokes(b64tx, wallet) {
+  try {
+    const m = VersionedTransaction.deserialize(Buffer.from(b64tx, "base64")).message;
+    if (m.addressTableLookups.length || !onlyWalletSigns({ message: m }, wallet)) return false;
+    const keys = m.staticAccountKeys;
+    return m.compiledInstructions.every((ix) => {
+      const program = keys[ix.programIdIndex], d = ix.data;
+      if (program.equals(ComputeBudgetProgram.programId)) return d[0] === 2 || d[0] === 3; // unit limit, unit price
+      return PROGRAMS.some((p) => p.equals(program)) && d.length === 1 && d[0] === 5 // Revoke
+        && ix.accountKeyIndexes.length === 2 && keys[ix.accountKeyIndexes[1]].toBase58() === String(wallet);
+    });
+  } catch { return false; }
+}
+
+async function approvals(env, b) {
+  const wallet = walletKey(b.wallet);
+  const all = (await Promise.all(PROGRAMS.map((p) => tokenAccounts(env, wallet, { programId: p.toBase58() })))).flat();
+  const found = all.map((t) => ({ t, state: approvalState(t.acc, wallet) })).filter((x) => x.state);
+  const active = found.filter((x) => x.state === "active");
+  const now = active.slice(0, MAX_REVOKE).map((x) => x.t);
+  const txs = now.length ? pack(wallet, now.map((t) => ({ ixs: [createRevokeInstruction(t.address, wallet, [], t.program)], cu: CU.revoke })), await blockhash(env)) : [];
+  if (!txs.every((t) => onlyRevokes(t.b64, wallet.toBase58()))) throw new HttpError(500, "The transaction didn't pass our checks. Nothing was built.");
+  // Decimals are only for display, so a failed read never blocks a revoke.
+  const decimals = new Map(), mints = [...new Set(found.map((x) => x.t.acc.mint.toBase58()))];
+  const read = await many(env, mints).catch(() => []);
+  read.forEach((v, i) => { try { const a = info(v); decimals.set(mints[i], unpackMint(new PublicKey(mints[i]), a, PROGRAMS.find((p) => p.equals(a.owner))).decimals); } catch {} });
+  // Accounts with coins in them first (that is what can be taken today), frozen ones last.
+  const rank = ({ t, state }) => (state === "frozen" ? 2 : t.acc.amount > 0n ? 0 : 1);
+  return {
+    txs: txs.map((t) => t.b64),
+    summary: {
+      count: now.length, fees: String(sumFees(txs)), more: active.length - now.length, frozen: found.length - active.length,
+      approvals: [...found].sort((a, b) => rank(a) - rank(b)).map(({ t, state }) => ({ account: t.address.toBase58(), mint: t.acc.mint.toBase58(), decimals: decimals.get(t.acc.mint.toBase58()) ?? null, delegate: t.acc.delegate.toBase58(), allowance: String(t.acc.delegatedAmount), balance: String(t.acc.amount), state })),
+    },
   };
 }
 
@@ -354,7 +399,7 @@ export async function tools(req, env, url, { body, limited, refuseBlocked, json 
   const p = url.pathname, method = req.method;
   const cm = p.match(/^\/api\/tools\/check\/([^/]+)$/);
   if (cm && method === "GET") { await limited(env, req, "check"); return json(await check(env, cm[1])); }
-  const route = { "/api/tools/close": close, "/api/tools/burn": burn, "/api/tools/multisend": multisend }[p];
+  const route = { "/api/tools/close": close, "/api/tools/burn": burn, "/api/tools/multisend": multisend, "/api/tools/approvals": approvals }[p];
   if (route && method === "POST") {
     refuseBlocked(env, req);
     await limited(env, req, "tools");
